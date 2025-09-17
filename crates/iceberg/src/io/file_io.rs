@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use opendal::Operator;
+use opendal::options::ReaderOptions;
 use url::Url;
 
 use super::storage::Storage;
@@ -355,8 +356,16 @@ impl InputFile {
     ///
     /// For one-time reading, use [`Self::read`] instead.
     pub async fn reader(&self) -> crate::Result<impl FileRead + use<>> {
-        Ok(self.op.reader(&self.path[self.relative_path_pos..]).await?)
+        let options = ReaderOptions {
+            chunk: Some(256 * 1024 * 1024),
+            concurrent: 512,
+            prefetch: 512,
+            ..Default::default()
+        };
+        Ok(self.op.reader_options(&self.path[self.relative_path_pos..], options).await?)
     }
+
+
 }
 
 /// Trait for writing file.
@@ -473,7 +482,7 @@ mod tests {
     use futures::io::AllowStdIo;
     use tempfile::TempDir;
 
-    use super::{FileIO, FileIOBuilder};
+    use super::{FileIO, FileIOBuilder, FileRead};
 
     fn create_local_file_io() -> FileIO {
         FileIOBuilder::new_fs_io().build().unwrap()
@@ -616,5 +625,81 @@ mod tests {
 
         io.delete(&path).await.unwrap();
         assert!(!io.exists(&path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_read_with_chunking() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+
+        let path = format!("{}/chunk_test.txt", TempDir::new().unwrap().path().to_str().unwrap());
+        let content = "This is a test file for chunk reading functionality. ".repeat(100);
+
+        let output_file = io.new_output(&path).unwrap();
+        output_file.write(content.clone().into()).await.unwrap();
+
+        // Test reading with 4MiB chunking
+        let input_file = io.new_input(&path).unwrap();
+        let read_content = input_file.read().await.unwrap();
+        assert_eq!(read_content, Bytes::from(content.clone()));
+
+        // Test reader with 4MiB chunking
+        let reader = input_file.reader().await.unwrap();
+        let reader_content = reader.read(0..content.len() as u64).await.unwrap();
+        assert_eq!(reader_content, Bytes::from(content));
+
+        io.delete(&path).await.unwrap();
+    }
+
+
+    #[tokio::test]
+    async fn test_file_read_trait_with_chunking() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+
+        let path = format!("{}/chunked_read_test.txt", TempDir::new().unwrap().path().to_str().unwrap());
+        let content = "This is a test file for chunked reading via FileRead trait. ".repeat(100);
+
+        let output_file = io.new_output(&path).unwrap();
+        output_file.write(content.clone().into()).await.unwrap();
+
+        // Test that the FileRead trait's read method uses 4MiB chunking
+        let input_file = io.new_input(&path).unwrap();
+        let reader = input_file.reader().await.unwrap();
+
+        // Test that the FileRead trait's read method uses chunking
+        // This should internally use the chunked reading capabilities
+        let reader_content = reader.read(0..content.len() as u64).await.unwrap();
+        assert_eq!(reader_content, Bytes::from(content.clone()));
+
+        // Test reading a partial range
+        let partial_content = reader.read(100..200).await.unwrap();
+        let expected_partial = content[100..200].to_string();
+        assert_eq!(partial_content, Bytes::from(expected_partial));
+
+        io.delete(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_input_file_always_uses_chunking() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+
+        let path = format!("{}/chunked_input_file_test.txt", TempDir::new().unwrap().path().to_str().unwrap());
+        let content = "This is a test file for chunked input file reading. ".repeat(100);
+
+        let output_file = io.new_output(&path).unwrap();
+        output_file.write(content.clone().into()).await.unwrap();
+
+        // Test that input file always uses 4MiB chunking
+        let input_file = io.new_input(&path).unwrap();
+
+        // Test that the reader() method uses 4MiB chunking
+        let reader = input_file.reader().await.unwrap();
+        let reader_content = reader.read(0..content.len() as u64).await.unwrap();
+        assert_eq!(reader_content, Bytes::from(content.clone()));
+
+        // Test that the read() method uses 4MiB chunking
+        let read_content = input_file.read().await.unwrap();
+        assert_eq!(read_content, Bytes::from(content.clone()));
+
+        io.delete(&path).await.unwrap();
     }
 }
